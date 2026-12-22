@@ -1,3 +1,14 @@
+# Replace the Lanczos vector `x`, which has vanished, with a random unit vector
+# that is orthogonal to the vectors in `basis`.
+function _restart!(x, basis)
+    copyto!(x, randn(length(x)))
+    # Orthogonalize twice to reach working precision
+    for _ in 1:2, b in basis
+        axpy!(-dot(b, x), b, x)
+    end
+    return rmul!(x, inv(norm(x)))
+end
+
 function _biLanczosIterations!(A, stepsize, αs, βs, U, V, μs, νs, maxνs, maxμs, τ, reorth_in, tolreorth, debug)
 
     m, n = size(A)
@@ -10,12 +21,25 @@ function _biLanczosIterations!(A, stepsize, αs, βs, U, V, μs, νs, maxνs, ma
 
     iter = length(αs)
 
+    # The factorization is complete (see below), so there is nothing left to do.
+    if length(U) == iter
+        return reorth_μ
+    end
+
     u = U[iter + 1]
     v = V[iter]
     β = βs[iter]
 
     for j = iter .+ (1:stepsize)
         # The v step
+        if j > n
+            # The vectors in V span the whole space, so A'u - β*v is zero and
+            # there is no next v. Then A*V = U*B is a complete factorization of A.
+            # Record it as a zero α and a zero β that have no vectors, and stop.
+            push!(αs, zero(β))
+            push!(βs, zero(β))
+            return reorth_μ
+        end
         vOld = v
         ## apply operator
         v = A'u
@@ -28,13 +52,15 @@ function _biLanczosIterations!(A, stepsize, αs, βs, U, V, μs, νs, maxνs, ma
 
         ## run ω recurrence
         reorth_ν = false
-        for i = 1:j - 1
-            ν = βs[i]*μs[i + 1] + αs[i]*μs[i] - β*νs[i]
-            ν = (ν + copysign(τ, ν))/α
-            if abs(ν) > tolreorth
-                reorth_ν |= true
+        if α > max(m, n)*τ
+            for i = 1:j - 1
+                ν = βs[i]*μs[i + 1] + αs[i]*μs[i] - β*νs[i]
+                ν = (ν + copysign(τ, ν))/α
+                if abs(ν) > tolreorth
+                    reorth_ν |= true
+                end
+                νs[i] = ν
             end
-            νs[i] = ν
         end
         if j > 1
             push!(maxνs, maximum(abs, νs))
@@ -52,12 +78,32 @@ function _biLanczosIterations!(A, stepsize, αs, βs, U, V, μs, νs, maxνs, ma
             α = norm(v)
         end
 
+        ## restart if v has vanished (breakdown). U[1:j] and V[1:j-1] then span
+        ## a pair of invariant subspaces and v has no direction left. As PROPACK
+        ## does, continue with a vector that is orthogonal to the previous ones
+        ## and is not coupled to them, i.e. α = 0.
+        if α > max(m, n)*τ
+            rmul!(v, inv(α))
+        else
+            debug && println("Restart v")
+            _restart!(v, V)
+            α = zero(α)
+            νs[1:j - 1] .= eps(Tr)
+            reorth_ν = true
+        end
+
         ## update the result vectors
         push!(αs, α)
-        rmul!(v, inv(α))
         push!(V, v)
 
         # The u step
+        if j == m
+            # The vectors in U span the whole space, so A*v - α*u is zero and
+            # there is no next u. Then A'U = V*B' is a complete factorization of A'.
+            # Record it as a zero β that has no vector, and stop.
+            push!(βs, zero(α))
+            return reorth_μ
+        end
         uOld = u
         ## apply operator
         u = A*v
@@ -70,16 +116,18 @@ function _biLanczosIterations!(A, stepsize, αs, βs, U, V, μs, νs, maxνs, ma
 
         ## run ω recurrence
         reorth_μ = false
-        for i = 1:j
-            μ = αs[i]*νs[i] - α*μs[i]
-            if i > 1
-                μ += βs[i - 1]*νs[i-1]
+        if β > max(m, n)*τ
+            for i = 1:j
+                μ = αs[i]*νs[i] - α*μs[i]
+                if i > 1
+                    μ += βs[i - 1]*νs[i-1]
+                end
+                μ = (μ + copysign(τ, μ))/β
+                if abs(μ) > tolreorth
+                    reorth_μ |= true
+                end
+                μs[i] = μ
             end
-            μ = (μ + copysign(τ, μ))/β
-            if abs(μ) > tolreorth
-                reorth_μ |= true
-            end
-            μs[i] = μ
         end
         push!(maxμs, maximum(μs))
         push!(μs, 1)
@@ -96,9 +144,19 @@ function _biLanczosIterations!(A, stepsize, αs, βs, U, V, μs, νs, maxνs, ma
             nReorth += 1
         end
 
+        ## restart if u has vanished (breakdown), as for v above
+        if β > max(m, n)*τ
+            rmul!(u, inv(β))
+        else
+            debug && println("Restart u")
+            _restart!(u, U)
+            β = zero(β)
+            μs[1:j] .= eps(Tr)
+            reorth_μ = true
+        end
+
         ## update the result vectors
         push!(βs, β)
-        rmul!(u, inv(β))
         push!(U, u)
     end
 
@@ -114,6 +172,11 @@ function biLanczos(A,
     stepsize = max(1, div(nvals, 10)),
     debug = false)
 
+    m, n = size(A)
+    if nvals > min(m, n)
+        throw(ArgumentError("cannot compute $nvals singular values of an operator of size ($m, $n)"))
+    end
+
     Tv = eltype(initvec)
     Tr = real(Tv)
 
@@ -126,12 +189,14 @@ function biLanczos(A,
     v = A'initvec
     rmul!(v, inv(nrmInit))
     α = norm(v)
-    if isone(α)
-        # We need v to change when scaled with α.
-        # Otherwise the basis generation might break down.
-        α = nextfloat(α)
+    # The cases where v or u vanish are handled as in _biLanczosIterations!
+    # There is no estimate of the norm of A yet and no earlier v that a new v
+    # has to be orthogonal to, so only a v that is exactly zero needs a restart.
+    if iszero(α)
+        _restart!(v, ())
+    else
+        rmul!(v, inv(α))
     end
-    rmul!(v, inv(α))
     V = fill(v, 1)
     αs = fill(α, 1)
 
@@ -141,14 +206,33 @@ function biLanczos(A,
     rmul!(uOld, inv(nrmInit))
     axpy!(eltype(u)(-α), uOld, u)
     β = norm(u)
-    rmul!(u, inv(β))
-    U = typeof(u)[uOld, u]
-    βs = fill(β, 1)
 
     # error estimate used in ω recurrence
     τ = eps(Tr)*(α + β)
-    ν = 1 + τ/α
-    μ = τ/β
+
+    # The first u is orthogonal to uOld to a precision of about τ/β.
+    # Reorthogonalize if that is not within the tolerance, as the
+    # ω recurrence triggers for the later vectors.
+    reorth = τ > tolreorth*β
+    if reorth
+        axpy!(-dot(uOld, u), uOld, u)
+        β = norm(u)
+    end
+
+    U = typeof(u)[uOld]
+    if m == 1
+        # uOld spans the whole space
+        β = zero(β)
+    elseif β > max(m, n)*τ
+        rmul!(u, inv(β))
+        push!(U, u)
+    else
+        _restart!(u, U)
+        β = zero(β)
+        push!(U, u)
+    end
+    βs = fill(β, 1)
+    μ = reorth || iszero(β) ? eps(Tr) : τ/β
 
     # Arrays for saving the estimates of the maximum angles between Lanczos vectors
     maxμs = Tr[]
@@ -157,7 +241,7 @@ function biLanczos(A,
     μs = Tr[μ, 1]
     νs = Tr[one(μ)]
 
-    reorth_μ = _biLanczosIterations!(A, nvals - 1, αs, βs, U, V, μs, νs, maxμs, maxνs, τ, false, tolreorth, debug)
+    reorth_μ = _biLanczosIterations!(A, nvals - 1, αs, βs, U, V, μs, νs, maxμs, maxνs, τ, reorth || iszero(β), tolreorth, debug)
 
     # Iteration count
     iter = nvals
@@ -178,9 +262,10 @@ function biLanczos(A,
 
         # Test for convergence. A Ritzvalue is considered converged if
         # either the last component of the corresponding vector is (relatively)
-        # small or if the last component in βs is small (or both)
-        if all(abs.(UU[end, 1:nvals])*βs[end] .< tolconv*ss[1:nvals]) &&
-           all(abs.(VV[end, 1:nvals])*βs[end] .< tolconv*ss[1:nvals])
+        # small or if the last component in βs is small (or both). When the
+        # last component in βs is zero, all Ritzvalues are exact, zeros included.
+        if all(abs.(UU[end, 1:nvals])*βs[end] .<= tolconv*ss[1:nvals]) &&
+           all(abs.(VV[end, 1:nvals])*βs[end] .<= tolconv*ss[1:nvals])
             hasConv = true
             break
         end
@@ -242,11 +327,13 @@ function _tsvd(A,
         stepsize = stepsize,
         debug = debug)
 
-    # Calculate the bidiagonal SVD
-    smU, sms, smV = svd(B)
+    # Calculate the bidiagonal SVD. When the vectors in V span the whole space,
+    # the last column of B is zero and has no vector in V (see _biLanczosIterations!)
+    k = length(V)
+    smU, sms, smV = k < size(B, 2) ? svd(Matrix(B)[:, 1:k]) : svd(B)
 
     # Create matrices from the Vectors of vectors and update U and V
-    mU = hcat(U[1:end-1])
+    mU = hcat(U[1:size(B, 1)])
     mV = hcat(V)
 
     # Adapt the matrix type of the (LAPACK) SVD matrices to the type of mU and mV
@@ -286,7 +373,7 @@ and
 
 corresponding to the operations `y := α*op(A)*x + β*y` where `op` can be either the identity or the conjugate transpose of `A`. If the `initvec` argument is not supplied then it is furthermore required that `A` supports `eltype` and `size`.
 
-- `nvals`: The number of singular values and vectors to compute. Default is one (the largest).
+- `nvals`: The number of singular values and vectors to compute. Default is one (the largest). At most `minimum(size(A))`.
 
 
 
